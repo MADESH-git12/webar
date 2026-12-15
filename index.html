@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MARVEL Superhero Gallery – VR</title>
+  <script src="https://aframe.io/releases/1.4.2/aframe.min.js"></script>
+
+  <style>
+    /* Desktop help panel (hidden automatically inside VR) */
+    #hud {
+      position: fixed;
+      left: 16px;
+      bottom: 16px;
+      z-index: 10;
+      padding: 12px 16px;
+      max-width: 280px;
+      font: 13px/1.5 "Segoe UI", Arial, sans-serif;
+      color: #f4f6ff;
+      background: rgba(10, 15, 31, 0.78);
+      border: 1px solid #e62429;
+      border-left-width: 4px;
+      border-radius: 8px;
+      pointer-events: none;
+    }
+    #hud strong { color: #ffd24a; letter-spacing: 1px; }
+    #hud.hidden { display: none; }
+  </style>
+
+  <script>
+    /* ------------------------------------------------------------------
+       SYSTEM + COMPONENT: hero-card
+       Click (mouse or VR laser) on a card -> show its model, hide the
+       others, update the caption, and play ONLY that hero's audio.
+    ------------------------------------------------------------------ */
+    AFRAME.registerSystem('hero-card', {
+      init: function () {
+        this.currentModel = null;
+      },
+
+      stopAllAudio: function () {
+        document.querySelectorAll('a-assets audio').forEach(function (a) {
+          a.pause();
+          a.currentTime = 0;
+        });
+      },
+
+      select: function (data) {
+        const scene = this.sceneEl;
+
+        // 1. Hide every superhero model
+        scene.querySelectorAll('.hero-model').forEach(function (m) {
+          m.setAttribute('visible', false);
+        });
+
+        // 2. Stop any audio that is currently playing
+        this.stopAllAudio();
+
+        // 3. Show the chosen model with a small pop-in animation
+        if (data.model) {
+          data.model.setAttribute('visible', true);
+          data.model.removeAttribute('animation__pop');
+          data.model.setAttribute('animation__pop', {
+            property: 'scale',
+            from: '0.5 0.5 0.5',
+            to: '1 1 1',
+            dur: 600,
+            easing: 'easeOutBack'
+          });
+          this.currentModel = data.model;
+        }
+
+        // 4. Update caption
+        const info = document.querySelector('#infoText');
+        if (info) {
+          info.setAttribute('value', data.caption);
+          info.setAttribute('color', data.accent);
+        }
+
+        // 5. Tint the pedestal ring with the hero's colour
+        const ring = document.querySelector('#pedestalRing');
+        if (ring) {
+          ring.setAttribute('material', 'color', data.accent);
+          ring.setAttribute('material', 'emissive', data.accent);
+        }
+
+        // 6. Play this hero's audio (allowed because it follows a user click)
+        if (data.audio) {
+          const p = data.audio.play();
+          if (p && typeof p.catch === 'function') {
+            p.catch(function (err) {
+              console.warn('Audio could not play:', err);
+            });
+          }
+        }
+      }
+    });
+
+    AFRAME.registerComponent('hero-card', {
+      schema: {
+        caption: { type: 'string' },
+        model:   { type: 'selector' },
+        audio:   { type: 'selector' },
+        accent:  { type: 'color', default: '#ffd24a' }
+      },
+
+      init: function () {
+        this.el.addEventListener('click', () => {
+          this.system.select(this.data);
+        });
+      }
+    });
+
+
+    /* ------------------------------------------------------------------
+       COMPONENT: fit-model
+       Automatically scales any GLB to a target height and sits it on the
+       floor / pedestal, centred. Fixes models that are huge or tiny.
+    ------------------------------------------------------------------ */
+    AFRAME.registerComponent('fit-model', {
+      schema: {
+        height:   { type: 'number', default: 2.2 },
+        maxWidth: { type: 'number', default: 2.4 }
+      },
+
+      init: function () {
+        this.el.addEventListener('model-loaded', () => this.fit());
+      },
+
+      fit: function () {
+        const el = this.el;
+        const mesh = el.getObject3D('mesh');
+        if (!mesh) return;
+
+        el.object3D.scale.set(1, 1, 1);
+        el.object3D.position.set(0, 0, 0);
+        el.object3D.updateMatrixWorld(true);
+
+        // Bounding box measured in the entity's own local space
+        const inv = new THREE.Matrix4().copy(el.object3D.matrixWorld).invert();
+        const box = new THREE.Box3();
+        const tmp = new THREE.Matrix4();
+
+        mesh.traverse(function (child) {
+          if (child.isMesh && child.geometry) {
+            if (!child.geometry.boundingBox) child.geometry.computeBoundingBox();
+            const b = child.geometry.boundingBox.clone();
+            tmp.multiplyMatrices(inv, child.matrixWorld);
+            b.applyMatrix4(tmp);
+            box.union(b);
+          }
+        });
+
+        if (box.isEmpty()) {
+          box.setFromObject(mesh);
+        }
+
+        const size = new THREE.Vector3();
+        const center = new THREE.Vector3();
+        box.getSize(size);
+        box.getCenter(center);
+
+        if (!isFinite(size.y) || size.y <= 0) return;
+
+        const widest = Math.max(size.x, size.z, 0.0001);
+        const s = Math.min(this.data.height / size.y, this.data.maxWidth / widest);
+
+        el.object3D.scale.setScalar(s);
+        el.object3D.position.set(-center.x * s, -box.min.y * s, -center.z * s);
+      }
+    });
+
+
+    /* ------------------------------------------------------------------
+       COMPONENT: thumbstick-turn  (attach to BOTH controllers)
+       Smooth rotation of the camera rig using the thumbstick.
+    ------------------------------------------------------------------ */
+    AFRAME.registerComponent('thumbstick-turn', {
+      schema: { speed: { type: 'number', default: 2 } },
+
+      init: function () {
+        this.el.addEventListener('thumbstickmoved', (evt) => {
+          const x = evt.detail.x;
+          if (Math.abs(x) < 0.2) return;
+
+          const rig = document.querySelector('#rig');
+          if (!rig) return;
+
+          const rotation = rig.getAttribute('rotation');
+          rig.setAttribute('rotation', {
+            x: rotation.x,
+            y: rotation.y - x * this.data.speed,
+            z: rotation.z
+          });
+        });
+      }
+    });
+
+
+    /* ------------------------------------------------------------------
+       COMPONENT: camera-wasd
+       WASD / arrow-key movement relative to where you are LOOKING,
+       kept inside the gallery walls.
+    ------------------------------------------------------------------ */
+    AFRAME.registerComponent('camera-wasd', {
+      schema: {
+        speed: { type: 'number', default: 3.5 },
+        bound: { type: 'number', default: 6 }
+      },
+
+      init: function () {
+        this.keys = {};
+        this.quat = new THREE.Quaternion();
+        this.euler = new THREE.Euler(0, 0, 0, 'YXZ');
+
+        this.onDown = (e) => { this.keys[e.code] = true; };
+        this.onUp   = (e) => { this.keys[e.code] = false; };
+        this.onBlur = () => { this.keys = {}; };
+
+        window.addEventListener('keydown', this.onDown);
+        window.addEventListener('keyup', this.onUp);
+        window.addEventListener('blur', this.onBlur);
+      },
+
+      remove: function () {
+        window.removeEventListener('keydown', this.onDown);
+        window.removeEventListener('keyup', this.onUp);
+        window.removeEventListener('blur', this.onBlur);
+      },
+
+      tick: function (time, delta) {
+        const k = this.keys;
+        const fwd = (k.KeyW || k.ArrowUp ? 1 : 0) - (k.KeyS || k.ArrowDown ? 1 : 0);
+        const side = (k.KeyD || k.ArrowRight ? 1 : 0) - (k.KeyA || k.ArrowLeft ? 1 : 0);
+        if (!fwd && !side) return;
+
+        const camera = this.el.sceneEl.camera;
+        if (!camera) return;
+
+        camera.getWorldQuaternion(this.quat);
+        this.euler.setFromQuaternion(this.quat);
+        const yaw = this.euler.y;
+
+        let dx = -Math.sin(yaw) * fwd + Math.cos(yaw) * side;
+        let dz = -Math.cos(yaw) * fwd - Math.sin(yaw) * side;
+        const len = Math.hypot(dx, dz) || 1;
+        const step = this.data.speed * (delta / 1000);
+
+        const pos = this.el.object3D.position;
+        const b = this.data.bound;
+        pos.x = Math.max(-b, Math.min(b, pos.x + (dx / len) * step));
+        pos.z = Math.max(-b, Math.min(b, pos.z + (dz / len) * step));
+      }
+    });
+
+
+    /* ------------------------------------------------------------------
+       Hide the desktop help panel while in VR
+    ------------------------------------------------------------------ */
+    document.addEventListener('DOMContentLoaded', function () {
+      const scene = document.querySelector('a-scene');
+      const hud = document.querySelector('#hud');
+      scene.addEventListener('enter-vr', () => hud.classList.add('hidden'));
+      scene.addEventListener('exit-vr', () => hud.classList.remove('hidden'));
+    });
+  </script>
+</head>
+
+<body>
+
+<div id="hud">
+  <strong>MARVEL GALLERY</strong><br>
+  Click a hero portrait to view the 3D model.<br>
+  <b>W A S D</b> move &nbsp;•&nbsp; <b>Drag mouse</b> look<br>
+  VR: point a laser &amp; pull trigger, thumbstick to turn.
+</div>
+
+<a-scene
+  background="color: #070b18"
+  cursor="rayOrigin: mouse"
+  raycaster="objects: .clickable"
+  loading-screen="backgroundColor: #070b18; dotsColor: #e62429"
+  vr-mode-ui="enabled: true">
+
+  <!-- ===================== ASSETS ===================== -->
+  <a-assets timeout="60000">
+    <!-- Images -->
+    <img id="thorImg"            src="images/thor.jpg">
+    <img id="ironmanImg"         src="images/ironman.jpg">
+    <img id="hulkImg"            src="images/hulk.jpg">
+    <img id="captainamericaImg"  src="images/captainamerica.jpg">
+
+    <!-- 3D models -->
+    <a-asset-item id="thorAsset"           src="models/thor.glb"></a-asset-item>
+    <a-asset-item id="ironmanAsset"        src="models/ironman.glb"></a-asset-item>
+    <a-asset-item id="hulkAsset"           src="models/hulk.glb"></a-asset-item>
+    <a-asset-item id="captainamericaAsset" src="models/captainamerica.glb"></a-asset-item>
+
+    <!-- Audio -->
+    <audio id="thorAudio"           src="audio/thor.mp3"           preload="auto"></audio>
+    <audio id="ironmanAudio"        src="audio/ironman.mp3"        preload="auto"></audio>
+    <audio id="hulkAudio"           src="audio/hulk.mp3"           preload="auto"></audio>
+    <audio id="captainamericaAudio" src="audio/captainamerica.mp3" preload="auto"></audio>
+  </a-assets>
+
+  <!-- ===================== PLAYER RIG ===================== -->
+  <a-entity id="rig" position="0 0 4.5" camera-wasd="speed: 3.5; bound: 6">
+
+    <!-- Camera (mouse look on desktop, headset in VR) -->
+    <a-entity camera look-controls position="0 1.6 0"></a-entity>
+
+    <!-- Left laser controller -->
+    <a-entity id="leftHand"
+              laser-controls="hand: left"
+              raycaster="objects: .clickable; far: 20"
+              thumbstick-turn="speed: 2"></a-entity>
+
+    <!-- Right laser controller -->
+    <a-entity id="rightHand"
+              laser-controls="hand: right"
+              raycaster="objects: .clickable; far: 20"
+              thumbstick-turn="speed: 2"></a-entity>
+  </a-entity>
+
+  <!-- ===================== LIGHTING ===================== -->
+  <a-entity light="type: ambient; color: #8c9bd1; intensity: 0.55"></a-entity>
+  <a-entity light="type: directional; color: #ffffff; intensity: 0.5" position="0 6 4"></a-entity>
+
+  <!-- Iron Man red + Thor/Cap blue wall washes -->
+  <a-entity light="type: point; color: #e62429; intensity: 0.9; distance: 14" position="-5.5 4.5 -5"></a-entity>
+  <a-entity light="type: point; color: #2f7bff; intensity: 0.9; distance: 14" position="5.5 4.5 -5"></a-entity>
+  <a-entity light="type: point; color: #ffd24a; intensity: 0.5; distance: 14" position="0 5 4"></a-entity>
+
+  <!-- Spotlight on the display pedestal -->
+  <a-entity light="type: spot; color: #ffffff; intensity: 1.6; angle: 38; penumbra: 0.5; distance: 12; target: #pedestal"
+            position="0 5.8 -0.5"></a-entity>
+
+  <!-- ===================== GALLERY ROOM (14 x 14 x 6) ===================== -->
+  <!-- Floor -->
+  <a-plane position="0 0 0" rotation="-90 0 0" width="14" height="14"
+           material="color: #0e1428; metalness: 0.6; roughness: 0.35"></a-plane>
+  <a-circle position="0 0.01 -2" rotation="-90 0 0" radius="2.6"
+            material="color: #16214a; metalness: 0.5; roughness: 0.4"></a-circle>
+
+  <!-- Front wall -->
+  <a-plane position="0 3 -7" width="14" height="6" color="#1a2348"></a-plane>
+  <!-- Back wall -->
+  <a-plane position="0 3 7" rotation="0 180 0" width="14" height="6" color="#111736"></a-plane>
+  <!-- Left wall -->
+  <a-plane position="-7 3 0" rotation="0 90 0" width="14" height="6" color="#141c3e"></a-plane>
+  <!-- Right wall -->
+  <a-plane position="7 3 0" rotation="0 -90 0" width="14" height="6" color="#141c3e"></a-plane>
+  <!-- Ceiling -->
+  <a-plane position="0 6 0" rotation="90 0 0" width="14" height="14" color="#0a0f22"></a-plane>
+
+  <!-- Red accent stripes near the ceiling -->
+  <a-box position="0 5.5 -6.95" width="14" height="0.12" depth="0.1"
+         material="color: #e62429; emissive: #e62429; emissiveIntensity: 0.8"></a-box>
+  <a-box position="0 5.5 6.95" width="14" height="0.12" depth="0.1"
+         material="color: #e62429; emissive: #e62429; emissiveIntensity: 0.8"></a-box>
+  <a-box position="-6.95 5.5 0" width="0.1" height="0.12" depth="14"
+         material="color: #e62429; emissive: #e62429; emissiveIntensity: 0.8"></a-box>
+  <a-box position="6.95 5.5 0" width="0.1" height="0.12" depth="14"
+         material="color: #e62429; emissive: #e62429; emissiveIntensity: 0.8"></a-box>
+
+  <!-- Gold skirting boards -->
+  <a-box position="0 0.1 -6.95" width="14" height="0.2" depth="0.1"
+         material="color: #ffd24a; emissive: #ffd24a; emissiveIntensity: 0.35"></a-box>
+  <a-box position="0 0.1 6.95" width="14" height="0.2" depth="0.1"
+         material="color: #ffd24a; emissive: #ffd24a; emissiveIntensity: 0.35"></a-box>
+  <a-box position="-6.95 0.1 0" width="0.1" height="0.2" depth="14"
+         material="color: #ffd24a; emissive: #ffd24a; emissiveIntensity: 0.35"></a-box>
+  <a-box position="6.95 0.1 0" width="0.1" height="0.2" depth="14"
+         material="color: #ffd24a; emissive: #ffd24a; emissiveIntensity: 0.35"></a-box>
+
+  <!-- Glowing ceiling light strips -->
+  <a-box position="-3 5.95 -2" width="0.25" height="0.05" depth="10"
+         material="color: #9fc4ff; emissive: #9fc4ff; emissiveIntensity: 1"></a-box>
+  <a-box position="3 5.95 -2" width="0.25" height="0.05" depth="10"
+         material="color: #9fc4ff; emissive: #9fc4ff; emissiveIntensity: 1"></a-box>
+
+  <!-- ===================== TITLE + CAPTION ===================== -->
+  <a-text value="MARVEL SUPERHERO GALLERY"
+          position="0 5.0 -6.9" align="center" width="12" color="#ffd24a"></a-text>
+  <a-text value="Marvel Cinematic Universe"
+          position="0 4.45 -6.9" align="center" width="6" color="#e62429"></a-text>
+
+  <a-text id="infoText"
+          value="Click or point at a superhero"
+          position="0 3.6 -6.9" align="center" width="9" color="#ffffff"></a-text>
+
+  <a-text value="AVENGERS ASSEMBLE"
+          position="0 3.4 6.9" rotation="0 180 0" align="center" width="9" color="#3a4a85"></a-text>
+
+  <!-- ===================== PEDESTAL ===================== -->
+  <a-cylinder id="pedestal" position="0 0.15 -2" radius="1.2" height="0.3"
+              material="color: #1b2a55; metalness: 0.7; roughness: 0.3"></a-cylinder>
+  <a-torus id="pedestalRing" position="0 0.32 -2" rotation="90 0 0"
+           radius="1.2" radius-tubular="0.035" segments-tubular="64"
+           material="color: #ffd24a; emissive: #ffd24a; emissiveIntensity: 0.9"
+           animation="property: material.emissiveIntensity; from: 0.5; to: 1.4; dir: alternate; dur: 1600; loop: true; easing: easeInOutSine"></a-torus>
+
+  <!-- ===================== 3D MODELS (only one visible at a time) ===================== -->
+  <!-- wrapper = floating, spinner = rotating, inner = auto-fitted GLB -->
+
+  <a-entity id="thorModel" class="hero-model" position="0 0.35 -2" visible="false"
+            animation__float="property: position; to: 0 0.6 -2; dir: alternate; dur: 2400; loop: true; easing: easeInOutSine">
+    <a-entity animation__spin="property: rotation; to: 0 360 0; dur: 14000; loop: true; easing: linear">
+      <a-entity gltf-model="#thorAsset" fit-model="height: 2.3" animation-mixer></a-entity>
+    </a-entity>
+  </a-entity>
+
+  <a-entity id="ironmanModel" class="hero-model" position="0 0.35 -2" visible="false"
+            animation__float="property: position; to: 0 0.65 -2; dir: alternate; dur: 2000; loop: true; easing: easeInOutSine">
+    <a-entity animation__spin="property: rotation; to: 0 360 0; dur: 12000; loop: true; easing: linear">
+      <a-entity gltf-model="#ironmanAsset" fit-model="height: 2.2" animation-mixer></a-entity>
+    </a-entity>
+  </a-entity>
+
+  <a-entity id="hulkModel" class="hero-model" position="0 0.35 -2" visible="false"
+            animation__float="property: position; to: 0 0.5 -2; dir: alternate; dur: 2800; loop: true; easing: easeInOutSine">
+    <a-entity animation__spin="property: rotation; to: 0 360 0; dur: 18000; loop: true; easing: linear">
+      <a-entity gltf-model="#hulkAsset" fit-model="height: 2.6; maxWidth: 2.8" animation-mixer></a-entity>
+    </a-entity>
+  </a-entity>
+
+  <a-entity id="captainamericaModel" class="hero-model" position="0 0.35 -2" visible="false"
+            animation__float="property: position; to: 0 0.55 -2; dir: alternate; dur: 2600; loop: true; easing: easeInOutSine">
+    <a-entity animation__spin="property: rotation; to: 0 360 0; dur: 16000; loop: true; easing: linear">
+      <a-entity gltf-model="#captainamericaAsset" fit-model="height: 2.2" animation-mixer></a-entity>
+    </a-entity>
+  </a-entity>
+
+  <!-- ===================== CLICKABLE HERO CARDS ===================== -->
+
+  <!-- THOR -->
+  <a-entity position="-3 2.4 -6.9">
+    <a-plane width="2.3" height="2.9" position="0 0 0"
+             material="color: #4aa8ff; emissive: #4aa8ff; emissiveIntensity: 0.7; shader: flat"></a-plane>
+    <a-plane width="2.15" height="2.75" position="0 0 0.01" material="color: #0b1020; shader: flat"></a-plane>
+    <!-- The image plane itself is the clickable element -->
+    <a-plane class="clickable" width="2" height="2" position="0 0.25 0.02"
+             material="src: #thorImg; shader: flat"
+             hero-card="caption: Thor – God of Thunder; model: #thorModel; audio: #thorAudio; accent: #4aa8ff"
+             animation__in="property: scale; to: 1.07 1.07 1.07; startEvents: mouseenter; dur: 200"
+             animation__out="property: scale; to: 1 1 1; startEvents: mouseleave; dur: 200"></a-plane>
+    <a-text value="THOR" position="0 -1.0 0.03" align="center" width="4" color="#ffffff"></a-text>
+  </a-entity>
+
+  <!-- IRON MAN -->
+  <a-entity position="3 2.4 -6.9">
+    <a-plane width="2.3" height="2.9" position="0 0 0"
+             material="color: #ff4b4b; emissive: #ff4b4b; emissiveIntensity: 0.7; shader: flat"></a-plane>
+    <a-plane width="2.15" height="2.75" position="0 0 0.01" material="color: #0b1020; shader: flat"></a-plane>
+    <!-- The image plane itself is the clickable element -->
+    <a-plane class="clickable" width="2" height="2" position="0 0.25 0.02"
+             material="src: #ironmanImg; shader: flat"
+             hero-card="caption: Iron Man – Genius, Billionaire, Hero; model: #ironmanModel; audio: #ironmanAudio; accent: #ff4b4b"
+             animation__in="property: scale; to: 1.07 1.07 1.07; startEvents: mouseenter; dur: 200"
+             animation__out="property: scale; to: 1 1 1; startEvents: mouseleave; dur: 200"></a-plane>
+    <a-text value="IRON MAN" position="0 -1.0 0.03" align="center" width="4" color="#ffffff"></a-text>
+  </a-entity>
+
+  <!-- HULK -->
+  <a-entity position="-6.9 2.4 -2" rotation="0 90 0">
+    <a-plane width="2.3" height="2.9" position="0 0 0"
+             material="color: #5cff7a; emissive: #5cff7a; emissiveIntensity: 0.7; shader: flat"></a-plane>
+    <a-plane width="2.15" height="2.75" position="0 0 0.01" material="color: #0b1020; shader: flat"></a-plane>
+    <!-- The image plane itself is the clickable element -->
+    <a-plane class="clickable" width="2" height="2" position="0 0.25 0.02"
+             material="src: #hulkImg; shader: flat"
+             hero-card="caption: Hulk – Strongest Avenger; model: #hulkModel; audio: #hulkAudio; accent: #5cff7a"
+             animation__in="property: scale; to: 1.07 1.07 1.07; startEvents: mouseenter; dur: 200"
+             animation__out="property: scale; to: 1 1 1; startEvents: mouseleave; dur: 200"></a-plane>
+    <a-text value="HULK" position="0 -1.0 0.03" align="center" width="4" color="#ffffff"></a-text>
+  </a-entity>
+
+  <!-- CAPTAIN AMERICA -->
+  <a-entity position="6.9 2.4 -2" rotation="0 -90 0">
+    <a-plane width="2.3" height="2.9" position="0 0 0"
+             material="color: #6aa5ff; emissive: #6aa5ff; emissiveIntensity: 0.7; shader: flat"></a-plane>
+    <a-plane width="2.15" height="2.75" position="0 0 0.01" material="color: #0b1020; shader: flat"></a-plane>
+    <!-- The image plane itself is the clickable element -->
+    <a-plane class="clickable" width="2" height="2" position="0 0.25 0.02"
+             material="src: #captainamericaImg; shader: flat"
+             hero-card="caption: Captain America – The First Avenger; model: #captainamericaModel; audio: #captainamericaAudio; accent: #6aa5ff"
+             animation__in="property: scale; to: 1.07 1.07 1.07; startEvents: mouseenter; dur: 200"
+             animation__out="property: scale; to: 1 1 1; startEvents: mouseleave; dur: 200"></a-plane>
+    <a-text value="CAPTAIN AMERICA" position="0 -1.0 0.03" align="center" width="4" color="#ffffff"></a-text>
+  </a-entity>
+
+</a-scene>
+</body>
+</html>
